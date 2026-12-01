@@ -105,6 +105,31 @@
       });
       check('browser compiler orders same-type strings only', ordering.status === 'ok' && ordering.outputText === '{"name":"a"}', JSON.stringify(ordering));
 
+      await runGenerated('browser compiler runs readable reference scenario', {
+        source: { kind: 'items', path: [] },
+        condition: { kind: 'group', op: 'and', children: [
+          { kind: 'leaf', path: ['global'], op: 'eq', value: true }
+        ] },
+        steps: [],
+        projection: [{ name: 'name', path: ['name'] }]
+      }, '[{"name":"a","global":true},{"name":"b","global":true},{"name":"c","global":"true"},{"name":"d"}]', '{"name":"a"}\n{"name":"b"}');
+
+      const diagnosticBuilder = {
+        source: { kind: 'root', path: [] },
+        condition: { kind: 'leaf', path: ['global'], op: 'eq', value: true },
+        steps: [],
+        projection: null
+      };
+      const diagnosticCompiled = core.compileDiagnostics(diagnosticBuilder);
+      const diagnostic = await run({
+        type: 'run',
+        input: '[{"global":true},{"global":false},{"name":"missing"},{"global":true},{"global":"true"}]',
+        filter: diagnosticCompiled.filter,
+        regexChecks: diagnosticCompiled.regexChecks,
+        limits
+      });
+      check('diagnostic filter runs in the bundled runtime', diagnostic.status === 'ok' && JSON.parse(diagnostic.outputText).rootArrayLength === 5, JSON.stringify(diagnostic));
+
       async function runGenerated(name, builder, input, expected, format) {
         const compiled = core.compileBuilder(builder);
         const normalized = core.normalizeInput(input, format || 'jsonl');

@@ -31,6 +31,321 @@ function assertInputError(fn, line) {
   assert.throws(fn, (error) => error && error.code === 'INVALID_INPUT' && (!line || error.line === line));
 }
 
+test('parsePathText accepts jq-style and JSON array paths', () => {
+  const cases = [
+    ['.global', ['global']],
+    ['global', ['global']],
+    ['  .a.b  ', ['a', 'b']],
+    ['a.b', ['a', 'b']],
+    ['.members[0].name', ['members', 0, 'name']],
+    ['members[0].name', ['members', 0, 'name']],
+    ['.', []],
+    ['', []],
+    ['["members",0]', ['members', 0]],
+    ['[0]', [0]],
+    ['.["first.name"]', ['first.name']],
+    ['."first.name"', ['first.name']],
+    ['.["a\\"b"]', ['a"b']],
+    ['.["a]b"]', ['a]b']],
+    ['.a.b[0]["x"]', ['a', 'b', 0, 'x']],
+    ['.a.[0]', ['a', 0]],
+    ['.[""]', ['']],
+    ['.["__proto__"]', ['__proto__']],
+    ['.["0"]', ['0']]
+  ];
+  for (const [text, expected] of cases) {
+    assert.deepEqual(JSON.parse(JSON.stringify(JQCore.parsePathText(text))), expected);
+  }
+  for (const text of [
+    '.[]',
+    '.a[-1]',
+    '.a[1:2]',
+    '.a.',
+    '.a b',
+    '[1.5]',
+    '.["a',
+    '.a[',
+    '..a',
+    '.a[9007199254740993]',
+    '[9007199254740993]'
+  ]) {
+    assert.throws(
+      () => JQCore.parsePathText(text),
+      (error) => error && error.name === 'TypeError' && error.message.includes('.name[0]') && error.message.includes('["name", 0]')
+    );
+  }
+  assert.throws(
+    () => JQCore.parsePathText(5),
+    (error) => error && error.name === 'TypeError' && error.message.includes('.name[0]') && error.message.includes('["name", 0]')
+  );
+  assert.throws(
+    () => JQCore.parsePathText('.first-name'),
+    (error) => error && error.name === 'TypeError'
+      && error.message.includes('.name[0]')
+      && error.message.includes('["name", 0]')
+      && error.message.includes('use .["first-name"] for keys with special characters')
+  );
+});
+
+test('formatPath round-trips literal keys and indices', () => {
+  const paths = [
+    [],
+    ['global'],
+    ['members', 0, 'name'],
+    ['first.name'],
+    [''],
+    ['__proto__'],
+    ['0'],
+    [0],
+    ['a b', 2, 'c']
+  ];
+  for (const path of paths) {
+    assert.deepEqual(JSON.parse(JSON.stringify(JQCore.parsePathText(JQCore.formatPath(path)))), path);
+  }
+  assert.equal(JQCore.formatPath(['members', 0, 'name']), '.members[0].name');
+  assert.equal(JQCore.formatPath(['first.name']), '.["first.name"]');
+  assert.equal(JQCore.formatPath([0]), '.[0]');
+  assert.equal(JQCore.formatPath(['a b', 2, 'c']), '.["a b"][2].c');
+  assert.equal(JQCore.formatPath([]), '.');
+});
+
+test('reference scenario compiles to readable jq and returns names of global records', () => {
+  const builder = {
+    source: { kind: 'items', path: [] },
+    condition: { kind: 'group', op: 'and', children: [
+      { kind: 'leaf', path: ['global'], op: 'eq', value: true }
+    ] },
+    steps: [],
+    projection: [{ name: 'name', path: ['name'] }]
+  };
+  const compiled = JQCore.compileBuilder(builder);
+  assert.doesNotMatch(compiled.filter, /__jqb_/);
+  assert.equal(compiled.filter, '(arrays | .[])\n| select((if type == "object" then .global else null end) == true)\n| {name: (if type == "object" then .name else null end)}');
+  assert.deepEqual(runCompiled(JSON.stringify([
+    { name: 'a', global: true },
+    { name: 'b', global: true },
+    { name: 'c', global: 'true' },
+    { name: 'd' }
+  ]), compiled), [{ name: 'a' }, { name: 'b' }]);
+});
+
+test('diagnostics count stages and conditions with real jq', () => {
+  const builder = {
+    source: { kind: 'items', path: [] },
+    condition: { kind: 'group', op: 'and', children: [
+      { kind: 'leaf', path: ['global'], op: 'eq', value: true }
+    ] },
+    steps: [],
+    projection: [{ name: 'name', path: ['name'] }]
+  };
+  const fixture = JSON.stringify([
+    { name: 'a', global: true },
+    { name: 'b', global: true },
+    { name: 'c', global: 'true' },
+    { name: 'd' },
+    { name: 'e', other: true }
+  ]);
+  assert.deepEqual(jq(fixture, JQCore.compileDiagnostics(builder).filter), [{
+    inputs: 1,
+    records: 5,
+    matched: 2,
+    rootArrayLength: null,
+    sourceNonArray: 0,
+    sourceTypes: [],
+    conditions: [
+      { key: '[]', matched: 2, present: null },
+      { key: '[0]', matched: 2, present: 3 }
+    ]
+  }]);
+
+  const rootBuilder = { ...builder, source: { kind: 'root', path: [] } };
+  assert.deepEqual(jq(fixture, JQCore.compileDiagnostics(rootBuilder).filter), [{
+    inputs: 1,
+    records: 1,
+    matched: 0,
+    rootArrayLength: 5,
+    sourceNonArray: 0,
+    sourceTypes: [],
+    conditions: [
+      { key: '[]', matched: 0, present: null },
+      { key: '[0]', matched: 0, present: 0 }
+    ]
+  }]);
+
+  const nestedRootBuilder = { ...builder, source: { kind: 'root', path: ['rows'] } };
+  assert.deepEqual(jq('{"rows":[{"global":true},{"global":false}]}', JQCore.compileDiagnostics(nestedRootBuilder).filter), [{
+    inputs: 1,
+    records: 1,
+    matched: 0,
+    rootArrayLength: 2,
+    sourceNonArray: 0,
+    sourceTypes: [],
+    conditions: [
+      { key: '[]', matched: 0, present: null },
+      { key: '[0]', matched: 0, present: 0 }
+    ]
+  }]);
+
+  const missingRootBuilder = { ...builder, source: { kind: 'root', path: ['x'] } };
+  assert.equal(
+    jq('[{"global":true}]', JQCore.compileDiagnostics(missingRootBuilder).filter)[0].rootArrayLength,
+    null
+  );
+
+  const itemsPathBuilder = {
+    source: { kind: 'items', path: ['xs'] },
+    condition: { kind: 'group', op: 'and', children: [] },
+    steps: [],
+    projection: null
+  };
+  assert.deepEqual(jq('{"xs":[1,2]}\n{"xs":{}}\n{}', JQCore.compileDiagnostics(itemsPathBuilder).filter), [{
+    inputs: 3,
+    records: 2,
+    matched: 2,
+    rootArrayLength: null,
+    sourceNonArray: 2,
+    sourceTypes: ['missing', 'object'],
+    conditions: [{ key: '[]', matched: 2, present: null }]
+  }]);
+
+  const nestedPathBuilder = {
+    source: { kind: 'items', path: ['a', 'b'] },
+    condition: { kind: 'group', op: 'and', children: [
+      { kind: 'leaf', path: ['c', 0], op: 'eq', value: 1 }
+    ] },
+    steps: [],
+    projection: null
+  };
+  assert.deepEqual(jq('1\nnull\n"s"\n[1]\n{"a":{"b":[{"c":[1]}]}}', JQCore.compileDiagnostics(nestedPathBuilder).filter), [{
+    inputs: 5,
+    records: 1,
+    matched: 1,
+    rootArrayLength: null,
+    sourceNonArray: 4,
+    sourceTypes: ['missing'],
+    conditions: [
+      { key: '[]', matched: 1, present: null },
+      { key: '[0]', matched: 1, present: 1 }
+    ]
+  }]);
+
+  const misspelled = {
+    ...builder,
+    condition: { kind: 'leaf', path: ['globl'], op: 'eq', value: true }
+  };
+  const misspelledResult = jq(fixture, JQCore.compileDiagnostics(misspelled).filter)[0];
+  assert.deepEqual(misspelledResult.conditions, [{ key: '[]', matched: 0, present: 0 }]);
+
+  const andBuilder = {
+    source: { kind: 'items', path: [] },
+    condition: { kind: 'group', op: 'and', children: [
+      { kind: 'leaf', path: ['a'], op: 'eq', value: 1 },
+      { kind: 'leaf', path: ['b'], op: 'eq', value: 1 }
+    ] },
+    steps: [],
+    projection: null
+  };
+  const andResult = jq('[{"a":1},{"b":1}]', JQCore.compileDiagnostics(andBuilder).filter)[0];
+  assert.deepEqual(andResult.conditions, [
+    { key: '[]', matched: 0, present: null },
+    { key: '[0]', matched: 1, present: 1 },
+    { key: '[1]', matched: 1, present: 1 }
+  ]);
+
+  const nestedBuilder = {
+    source: { kind: 'items', path: [] },
+    condition: { kind: 'group', op: 'and', children: [
+      { kind: 'group', op: 'not', children: [{ kind: 'group', op: 'or', children: [
+        { kind: 'leaf', path: ['x'], op: 'eq', value: 1 },
+        { kind: 'leaf', path: ['y'], op: 'eq', value: 2 }
+      ] }] },
+      { kind: 'leaf', path: ['items'], op: 'any', child: { kind: 'leaf', path: [], op: 'eq', value: 1 } }
+    ] },
+    steps: [],
+    projection: null
+  };
+  const nestedResult = jq('[{"x":1,"items":[1]},{"y":2,"items":[2]},{"items":[1]}]', JQCore.compileDiagnostics(nestedBuilder).filter)[0];
+  assert.deepEqual(nestedResult.conditions, [
+    { key: '[]', matched: 1, present: null },
+    { key: '[0]', matched: 1, present: null },
+    { key: '[0,0]', matched: 2, present: null },
+    { key: '[0,0,0]', matched: 1, present: 1 },
+    { key: '[0,0,1]', matched: 1, present: 1 },
+    { key: '[1]', matched: 2, present: 3 }
+  ]);
+
+  const regexBuilder = {
+    ...builder,
+    condition: { kind: 'leaf', path: ['name'], op: 'regex', value: '^a', flags: 'i' },
+    steps: [{ op: 'sub', path: ['name'], mode: 'emit', pattern: 'a', flags: '', replacement: 'x' }]
+  };
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(JQCore.compileDiagnostics(regexBuilder).regexChecks)),
+    JSON.parse(JSON.stringify(JQCore.compileBuilder(regexBuilder).regexChecks))
+  );
+});
+
+test('filters without conditions or projection omit unused helpers', () => {
+  const compiled = JQCore.compileBuilder({
+    source: { kind: 'root', path: [] },
+    condition: { kind: 'group', op: 'and', children: [] },
+    steps: [],
+    projection: null
+  });
+  assert.doesNotMatch(compiled.filter, /def /);
+  assert.deepEqual(runCompiled('{"a":1}', compiled), [{ a: 1 }]);
+});
+
+test('nested exists uses only the presence helper', () => {
+  const compiled = JQCore.compileBuilder({
+    source: { kind: 'root', path: [] },
+    condition: { kind: 'leaf', path: ['a', 'b'], op: 'exists' },
+    steps: [],
+    projection: null
+  });
+  assert.match(compiled.filter, /def has_path/);
+  assert.doesNotMatch(compiled.filter, /def field/);
+  assert.deepEqual(runCompiled('{"a":{"b":null}}\n{"a":{}}\n{"a":[1]}\n{"a":null}\n5', compiled), [{ a: { b: null } }]);
+});
+
+test('nested null with an index preserves numeric path semantics', () => {
+  const compiled = JQCore.compileBuilder({
+    source: { kind: 'root', path: [] },
+    condition: { kind: 'leaf', path: ['a', 0], op: 'null' },
+    steps: [],
+    projection: null
+  });
+  assert.deepEqual(runCompiled('{"a":[null]}\n{"a":[]}\n{"a":{"0":null}}', compiled), [{ a: [null] }]);
+});
+
+test('single index conditions do not match object keys or strings', () => {
+  const compiled = JQCore.compileBuilder({
+    source: { kind: 'root', path: [] },
+    condition: { kind: 'leaf', path: [1], op: 'eq', value: 2 },
+    steps: [],
+    projection: null
+  });
+  assert.deepEqual(runCompiled('[1,2]\n[1]\n{"1":2}\n"ab"', compiled), [[1, 2]]);
+});
+
+test('NOT conditions and projections retain non-object records', () => {
+  const compiled = JQCore.compileBuilder({
+    source: { kind: 'items', path: [] },
+    condition: { kind: 'group', op: 'not', children: [
+      { kind: 'leaf', path: ['global'], op: 'eq', value: true }
+    ] },
+    steps: [],
+    projection: [{ name: 'name', path: ['name'] }]
+  });
+  assert.deepEqual(runCompiled('[1,null,"x",[true],{"global":true,"name":"a"},{"name":"b"}]', compiled), [
+    { name: null },
+    { name: null },
+    { name: null },
+    { name: null },
+    { name: 'b' }
+  ]);
+});
+
 test('normalizes JSONC without changing number lexemes', () => {
   const result = JQCore.normalizeInput('{"url":"https://x//y",/*c*/"n":9007199254740993,}', 'jsonc');
   assert.equal(result.text, '{"url":"https://x//y",     "n":9007199254740993}');
@@ -125,6 +440,54 @@ test('present null differs from missing and numeric comparisons reject wrong typ
     condition: { kind: 'leaf', path: ['a'], op: 'gt', value: 2 }, steps: [], projection: null
   }).filter;
   assert.deepEqual(runCompiled('{"a":"9"}\n{"a":null}\n{"a":3}', { filter: greater }), [{ a: 3 }]);
+});
+
+test('native jq conditions distinguish null, types, missing keys, and non-object records', () => {
+  const runCondition = (op, value, input, expected) => {
+    const compiled = JQCore.compileBuilder({
+      source: { kind: 'root', path: [] },
+      condition: { kind: 'leaf', path: ['value'], op, value },
+      steps: [],
+      projection: null
+    });
+    assert.deepEqual(runCompiled(input, compiled), expected);
+  };
+  runCondition(
+    'eq',
+    null,
+    '{"value":null}\n{"value":"wrong"}\n{}\n{"value":null}\n7',
+    [{ value: null }, { value: null }]
+  );
+  runCondition(
+    'startsWith',
+    'pre',
+    '{"value":"prefix"}\n{"value":7}\n{}\n{"value":null}\n7',
+    [{ value: 'prefix' }]
+  );
+  runCondition(
+    'endsWith',
+    'fix',
+    '{"value":"prefix"}\n{"value":7}\n{}\n{"value":null}\n7',
+    [{ value: 'prefix' }]
+  );
+  runCondition(
+    'contains',
+    'bc',
+    '{"value":"abcd"}\n{"value":7}\n{}\n{"value":null}\n7',
+    [{ value: 'abcd' }]
+  );
+  runCondition(
+    'contains',
+    [2],
+    '{"value":[1,2,3]}\n{"value":"wrong"}\n{}\n{"value":null}\n7',
+    [{ value: [1, 2, 3] }]
+  );
+  runCondition(
+    'contains',
+    { b: 2 },
+    '{"value":{"a":1,"b":2}}\n{"value":[2]}\n{}\n{"value":null}\n7',
+    [{ value: { a: 1, b: 2 } }]
+  );
 });
 
 test('ordering accepts same-type strings and ne rejects incompatible types', () => {
